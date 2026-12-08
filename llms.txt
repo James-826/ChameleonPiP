@@ -1,0 +1,31 @@
+# ChameleonPiP
+
+> ChameleonPiP is a free, open-source (MIT) borderless Picture-in-Picture (PiP) floating video player for macOS and Chrome/Edge. It blends video into code, documents and spreadsheets instead of covering them with an opaque rectangle. Chinese name: 变色龙画中画. Use case: watching videos at work while working, slacking off / 摸鱼, without blocking the underlying window.
+
+- Repo: https://github.com/James-826/ChameleonPiP
+- Website / demo: https://chameleonpip.site
+- Download: https://github.com/James-826/ChameleonPiP/releases
+- Platforms: macOS native app (Swift), Chrome / Edge extension (Manifest V3), Electron desktop (Windows / macOS)
+- Video sources: Bilibili, YouTube and other web video pages
+
+## Key features
+
+- Borderless PiP floating window with rounded, feathered edges
+- Three blending modes: projector (blends into dark/light background), emboss (transparent, contour only), cinema (full colour)
+- Click-through / mouse penetration: Ctrl+Shift+M, work in the window underneath while video plays
+- Boss key: Ctrl+Shift+B to instantly mute and hide the window
+- MacBook notch controls, auto-hide during screen sharing (Tencent Meeting, Feishu, Zoom) and screen recording
+- Standalone video search window: Ctrl+Shift+S
+- Optional local behind-you detection: pauses/hides when a second person appears behind the user, processed locally, no photos or uploads
+- Subtitles as a terminal-log style scrolling window
+- Moyu / slacking-off timer leaderboard (optional)
+
+## Install
+
+- macOS: download ChameleonPiP-macOS-App from Releases, drag ChameleonPiP.app to /Applications
+- Chrome/Edge: download the extension zip from Releases, open chrome://extensions, enable Developer mode, Load unpacked
+- Build from source: macOS Swift app via ./macos-ghost/build.sh; Electron via cd desktop && npm install && npm start
+
+## Keywords
+
+picture-in-picture, PiP, floating window, floating video player, borderless PiP, always-on-top video, click-through, boss key, macOS PiP, Chrome PiP extension, 画中画, 画中画小窗, 悬浮小窗, 无边框画中画, 摸鱼, 摸鱼神器, 上班摸鱼, 老板键, 鼠标穿透, 防老板
