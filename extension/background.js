@@ -4,6 +4,8 @@ let activePipTabId = null;
 let streamingTabId = null;
 let ghostWsConnected = false;
 let cropPollTimer = null;
+let visibleCropTimer = null;
+let visibleCropBusy = false;
 let cachedGeckoState = null;
 let offscreenBootstrappedThisRun = false;
 const parasitePorts = new Set();
@@ -255,8 +257,65 @@ async function setTabStreamKeepAwake(tabId, enabled) {
   } catch (_) {}
 }
 
+function stopVisibleCropLoop() {
+  if (visibleCropTimer) {
+    clearInterval(visibleCropTimer);
+    visibleCropTimer = null;
+  }
+  visibleCropBusy = false;
+}
+
+async function startVisibleTabCropStream(tabId) {
+  if (!tabId) return { ok: false, reason: "no_tab" };
+  if (streamingTabId && streamingTabId !== tabId) {
+    stopCropPolling();
+    stopVisibleCropLoop();
+    chrome.tabs.sendMessage(streamingTabId, { type: "GECKO_STOP_DIRECT_STREAM", notifySessionEnd: false }).catch(() => {});
+    setTabStreamKeepAwake(streamingTabId, false);
+    chrome.runtime.sendMessage({ type: "GECKO_OFFSCREEN_STOP" }).catch(() => {});
+  }
+  stopVisibleCropLoop();
+  setStreamingTabId(tabId);
+  await ensureTabContentScripts(tabId);
+  await setTabStreamKeepAwake(tabId, true);
+  await ensureOffscreenDocument();
+  const crop = await queryVideoCropFromTab(tabId);
+  if (!cachedGeckoState) {
+    const stored = await chrome.storage.local.get(["geckoState"]);
+    cachedGeckoState = stored?.geckoState || {};
+  }
+  await chrome.runtime
+    .sendMessage({
+      type: "GECKO_OFFSCREEN_START_VISIBLE_CROP",
+      state: cachedGeckoState || {},
+      crop: crop || { nx: 0, ny: 0, nw: 1, nh: 1, aspect: 16 / 9, subtitle: "" },
+    })
+    .catch(() => {});
+  startCropPolling();
+  visibleCropTimer = setInterval(async () => {
+    if (!streamingTabId || visibleCropBusy) return;
+    visibleCropBusy = true;
+    try {
+      const tab = await chrome.tabs.get(streamingTabId).catch(() => null);
+      if (!tab || !tab.active) return;
+      const dataUrl = await chrome.tabs
+        .captureVisibleTab(tab.windowId, { format: "jpeg", quality: 74 })
+        .catch(() => null);
+      if (dataUrl && streamingTabId === tab.id) {
+        await chrome.runtime
+          .sendMessage({ type: "GECKO_OFFSCREEN_PUSH_VISIBLE_JPEG", dataUrl })
+          .catch(() => {});
+      }
+    } finally {
+      visibleCropBusy = false;
+    }
+  }, 45);
+  return { ok: true, streamingTabId, mode: "visible_crop" };
+}
+
 async function startDirectStreamForTab(tabId) {
   if (!tabId) return { ok: false, reason: "no_tab" };
+  stopVisibleCropLoop();
   if (streamingTabId && streamingTabId !== tabId) {
     stopCropPolling();
     chrome.tabs.sendMessage(streamingTabId, { type: "GECKO_STOP_DIRECT_STREAM", notifySessionEnd: false }).catch(() => {});
@@ -277,6 +336,7 @@ async function startDirectStreamForTab(tabId) {
 }
 
 async function startTabStream(tabId, preIssuedStreamId) {
+  stopVisibleCropLoop();
   if (streamingTabId && streamingTabId !== tabId) {
     chrome.tabs.sendMessage(streamingTabId, { type: "GECKO_STOP_DIRECT_STREAM" }).catch(() => {});
     setTabStreamKeepAwake(streamingTabId, false);
@@ -325,6 +385,7 @@ async function startTabStream(tabId, preIssuedStreamId) {
 
 async function stopTabStream() {
   stopCropPolling();
+  stopVisibleCropLoop();
   const prevTabId = streamingTabId;
   setStreamingTabId(null);
   ghostWsConnected = false;
@@ -402,6 +463,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "GECKO_STREAM_STOPPED") {
     stopCropPolling();
+    stopVisibleCropLoop();
     const prevTabId = streamingTabId;
     setStreamingTabId(null);
     ghostWsConnected = false;
@@ -506,12 +568,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "GECKO_START_VISIBLE_TAB_CROP_STREAM") {
+    const tid = msg.tabId || sender.tab?.id;
+    startVisibleTabCropStream(tid).then((res) => sendResponse(res));
+    return true;
+  }
+
   if (msg.type === "GECKO_REGISTER_DIRECT_PAGE_STREAM") {
     const tid = sender.tab?.id;
     if (!tid) {
       sendResponse({ ok: false });
       return false;
     }
+    stopVisibleCropLoop();
     (async () => {
       if (streamingTabId && streamingTabId !== tid) {
         stopCropPolling();

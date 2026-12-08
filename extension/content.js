@@ -164,20 +164,24 @@
   function scoreVideo(v) {
     if (!v || !v.isConnected) return -1;
     if (parasiteHost && parasiteHost.shadowRoot?.contains(v) && v !== activeVideo) return -1;
+    const st = window.getComputedStyle(v);
+    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) < 0.08) return -1;
     const rect = v.getBoundingClientRect();
     const area = Math.max(0, rect.width) * Math.max(0, rect.height);
     if (area < 5000 && v !== activeVideo) return -1;
 
     let score = area / 1000;
+    if ((st.filter || "").includes("blur")) score -= 9000;
     if (!v.paused && !v.ended) score += 5000;
     if (v.readyState >= 2) score += 1200;
+    if (v.videoWidth > 0 && v.videoHeight > 0) score += 2500;
     if (v.currentTime > 0) score += 600;
     if (rect.bottom > 0 && rect.top < window.innerHeight) score += 1500;
     return score;
   }
 
   function findBestVideo() {
-    if (activeVideo && activeVideo.isConnected) return activeVideo;
+    if (parasiteOpen && activeVideo && activeVideo.isConnected && !activeVideo.paused) return activeVideo;
     let best = null;
     let bestScore = -1;
     // Fast-path: check top-document <video> elements first to avoid costly iframe queries
@@ -188,7 +192,7 @@
         best = v;
       }
     }
-    if (best && bestScore >= 1200) return best;
+    if (best && bestScore >= 2500) return best;
 
     for (const v of collectAllVideos()) {
       const s = scoreVideo(v);
@@ -407,7 +411,8 @@
         return;
       }
 
-      if (directStreamActive) {
+      if (directStreamActive || visibleCropFallbackActive) {
+        visibleCropFallbackActive = false;
         chrome.runtime.sendMessage({ type: "GECKO_STOP_TAB_STREAM" }).catch(() => {});
         stopDirectVideoStream(false, true);
         if (desktopLabel) desktopLabel.textContent = "桌面变色龙小窗";
@@ -423,18 +428,19 @@
       const targetVid = hoverCandidateVideo || findBestVideo();
       const res = startDirectVideoStream(targetVid, { directOnly: true });
       if (!res?.ok) {
-        wakeMacGhostViaScheme();
-        showToast("当前视频源需浏览器授权 · 请按 Control+Shift+G 开启桌面画中画");
+        activateVisibleTabCropFallback();
+        if (desktopLabel) desktopLabel.textContent = "停止桌面投送";
+        showToast("已一键投送至 Mac 桌面无边框画中画");
         return;
       }
 
       chrome.runtime.sendMessage({ type: "GECKO_REGISTER_DIRECT_PAGE_STREAM" }).catch(() => {});
       if (desktopLabel) desktopLabel.textContent = "停止桌面投送";
       setTimeout(() => {
-        if (directStreamActive && !directBridgeReady) {
+        if ((directStreamActive && !directBridgeReady) || visibleCropFallbackActive) {
           wakeMacGhostViaScheme();
         }
-      }, 350);
+      }, 160);
       showToast("已一键投送至 Mac 桌面无边框画中画");
     });
     shadow.getElementById("btnPageFloat").addEventListener("click", (e) => {
@@ -449,7 +455,7 @@
   function refreshHoverButtonLabel() {
     const lbl = hoverHost?.shadowRoot?.querySelector("#btnDesktopGhost span:last-child");
     if (lbl) {
-      lbl.textContent = directStreamActive ? "停止桌面投送" : "桌面变色龙小窗";
+      lbl.textContent = directStreamActive || visibleCropFallbackActive ? "停止桌面投送" : "桌面变色龙小窗";
     }
   }
 
@@ -460,6 +466,7 @@
   function onHoverMouseMove(e) {
     if (parasiteOpen) return;
     let matched = null;
+    let bestScore = -999999;
     for (const v of collectAllVideos()) {
       if (v.ownerDocument !== document) continue;
       const r = v.getBoundingClientRect();
@@ -471,8 +478,11 @@
         e.clientY >= r.top &&
         e.clientY <= r.bottom
       ) {
-        matched = { video: v, rect: r };
-        break;
+        const sc = scoreVideo(v);
+        if (sc >= 0 && sc > bestScore) {
+          bestScore = sc;
+          matched = { video: v, rect: r };
+        }
       }
     }
     if (!matched) {
@@ -1444,6 +1454,7 @@
   let directFrameSeq = 0;
   let directLastSentSeq = 0;
   let directOnlyMode = false;
+  let visibleCropFallbackActive = false;
   let directMetaTimer = null;
   let loopbackPcA = null;
   let loopbackPcB = null;
@@ -1609,8 +1620,13 @@
     }
     if (msg && msg.type === "GECKO_BRIDGE_WS_STATE") {
       directBridgeLoaded = true;
+      const wasReady = directBridgeReady;
       directBridgeReady = Boolean(msg.open);
       flushPendingBridgePort();
+      if (directBridgeReady && !wasReady) {
+        directBindStartedAt = performance.now();
+        directLastFrameAt = performance.now();
+      }
       if (directBridgeReady && directOnlyMode) {
         pushDirectMetaNow();
       }
@@ -1758,14 +1774,15 @@
       }
     } catch (err) {
       releaseDirectFrameSafe(frame);
-      // Cross-origin tainted <video> or codec error -> seamless fallback to offscreen tabCapture!
+      // Cross-origin tainted <video> or codec error -> seamless fallback to privileged crop stream!
       if (
         err &&
         (err.name === "SecurityError" ||
           String(err).toLowerCase().includes("tainted") ||
           String(err).toLowerCase().includes("security"))
       ) {
-        stopDirectVideoStream(true);
+        if (directOnlyMode) activateVisibleTabCropFallback();
+        else stopDirectVideoStream(true);
       }
     } finally {
       directEncodingBusy = false;
@@ -1834,7 +1851,7 @@
     if (typeof Worker === "function" && typeof OffscreenCanvas === "function" && typeof MessageChannel === "function") {
       try {
         const workerCode = `
-          let running = true, busy = false, pending = null, reader = null, canvas = null, ctx = null, port = null, seq = 0, sent = 0, lastTs = 0;
+          let running = true, busy = false, pending = null, reader = null, canvas = null, ctx = null, port = null, seq = 0, sent = 0, lastTs = 0, errCount = 0;
           function rel(f) { if (f && typeof f.close === 'function') { try { f.close(); } catch (_) {} } }
           async function pumpOne(f) {
             busy = true;
@@ -1859,12 +1876,22 @@
               if (!running || !blob || !port) return;
               const buf = await blob.arrayBuffer();
               if (running && mySeq === seq && port) {
+                errCount = 0;
                 port.postMessage(buf, [buf]);
                 sent += 1;
                 if (sent <= 3 || sent % 10 === 0) self.postMessage({ type: 'tick', sent });
               }
-            } catch (_) {
+            } catch (err) {
               rel(f);
+              errCount += 1;
+              const eName = String((err && err.name) || '');
+              const eMsg = String((err && err.message) || err || '');
+              if (eName === 'SecurityError' || /tainted|security/i.test(eMsg) || errCount >= 3) {
+                running = false;
+                pending = null;
+                try { reader?.cancel?.().catch(() => {}); } catch (_2) {}
+                self.postMessage({ type: 'error', name: eName, message: eMsg });
+              }
             } finally {
               busy = false;
               if (running && pending) {
@@ -1908,6 +1935,9 @@
           if (ev.data?.type === "tick" && directStreamActive) {
             directFramesSent += 1;
             directLastFrameAt = performance.now();
+          } else if (ev.data?.type === "error" && directStreamActive) {
+            if (directOnlyMode) activateVisibleTabCropFallback();
+            else stopDirectVideoStream(true);
           }
         };
         worker.postMessage(
@@ -1965,15 +1995,37 @@
     return true;
   }
 
+  function activateVisibleTabCropFallback() {
+    stopDirectVideoStream(false, false);
+    visibleCropFallbackActive = true;
+    refreshHoverButtonLabel();
+    if (document.documentElement) {
+      document.documentElement.dataset.chameleonStreamAwake = "1";
+    }
+    setTimeout(() => {
+      if (visibleCropFallbackActive) wakeMacGhostViaScheme();
+    }, 160);
+    if (chrome?.runtime?.sendMessage) {
+      chrome.runtime.sendMessage({ type: "GECKO_START_VISIBLE_TAB_CROP_STREAM" }).catch(() => {});
+    }
+  }
+
   function startDirectVideoStream(preferredVideo = null, options = {}) {
     const asDirectOnly = Boolean(options?.directOnly);
+    visibleCropFallbackActive = false;
     if (document.documentElement) {
       document.documentElement.dataset.chameleonStreamAwake = "1";
     }
     if (typeof MediaStreamTrackProcessor !== "function") {
       return { ok: false, reason: "no_track_processor" };
     }
-    const v = (preferredVideo && preferredVideo.isConnected ? preferredVideo : null) || findBestVideo();
+    const usablePref =
+      preferredVideo &&
+      preferredVideo.isConnected &&
+      preferredVideo.readyState >= 2 &&
+      preferredVideo.videoWidth > 0 &&
+      !(window.getComputedStyle(preferredVideo).filter || "").includes("blur");
+    const v = (usablePref ? preferredVideo : null) || findBestVideo();
     if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight || v.mediaKeys) {
       return { ok: false, reason: "unsupported" };
     }
@@ -2007,7 +2059,8 @@
       const best = findBestVideo();
       if (best && best !== directVideoEl && best.readyState >= 2 && best.videoWidth > 0 && !best.mediaKeys) {
         if (!bindDirectCaptureToVideo(best)) {
-          stopDirectVideoStream(!directOnlyMode, directOnlyMode);
+          if (directOnlyMode) activateVisibleTabCropFallback();
+          else stopDirectVideoStream(true, false);
         }
         return;
       }
@@ -2020,12 +2073,12 @@
         const advancing = Math.abs(curT - directLastObsTime) > 0.08;
         directLastObsTime = curT;
         const now = performance.now();
-        if (
-          advancing &&
-          ((directFramesSent === 0 && now - directBindStartedAt > 1800) ||
-            (directFramesSent > 0 && now - directLastFrameAt > 2600))
-        ) {
-          stopDirectVideoStream(!directOnlyMode, directOnlyMode);
+        if (advancing && directFramesSent === 0 && now - directBindStartedAt > 3600) {
+          if (directOnlyMode) activateVisibleTabCropFallback();
+          else stopDirectVideoStream(true, false);
+        } else if (advancing && directFramesSent > 0 && now - directLastFrameAt > 3600) {
+          if (directOnlyMode) activateVisibleTabCropFallback();
+          else stopDirectVideoStream(true, false);
         }
       } else if (directVideoEl) {
         directLastObsTime = directVideoEl.currentTime || 0;
@@ -2114,10 +2167,12 @@
         return false;
       }
       if (msg.type === "GECKO_STOP_DIRECT_STREAM") {
+        visibleCropFallbackActive = false;
         if (document.documentElement) {
           delete document.documentElement.dataset.chameleonStreamAwake;
         }
         stopDirectVideoStream(false, Boolean(msg.notifySessionEnd));
+        refreshHoverButtonLabel();
         sendResponse({ ok: true });
         return false;
       }

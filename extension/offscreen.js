@@ -247,8 +247,8 @@
     encodingBusy = true;
     const isVideoFrame = typeof src?.close === "function";
     try {
-      const vw = src.displayWidth || src.codedWidth || src.videoWidth || 0;
-      const vh = src.displayHeight || src.codedHeight || src.videoHeight || 0;
+      const vw = src.displayWidth || src.codedWidth || src.videoWidth || src.width || 0;
+      const vh = src.displayHeight || src.codedHeight || src.videoHeight || src.height || 0;
       if (!vw || !vh) {
         closeFrameSafe(src);
         return;
@@ -413,6 +413,21 @@
     }
   }
 
+  function startVisibleCropSession(initialState, initialCrop) {
+    stopCapture(false);
+    streamingActive = true;
+    directBypassActive = false;
+    streamStartedAt = performance.now();
+    lastDecodedFrames = -1;
+    idleHeartbeatFrames = 0;
+    encodingBusy = false;
+    crossTabSendBusy = false;
+    lastCaptureTs = 0;
+    if (initialState) currentState = initialState;
+    if (initialCrop) cropBox = { ...cropBox, ...initialCrop };
+    connectGhostWs();
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return false;
 
@@ -421,6 +436,33 @@
         sendResponse(res)
       );
       return true;
+    }
+
+    if (msg.type === "GECKO_OFFSCREEN_START_VISIBLE_CROP") {
+      startVisibleCropSession(msg.state, msg.crop);
+      sendResponse({ ok: true, wsConnected });
+      return false;
+    }
+
+    if (msg.type === "GECKO_OFFSCREEN_PUSH_VISIBLE_JPEG") {
+      if (
+        !streamingActive ||
+        encodingBusy ||
+        currentState?.bossMode ||
+        !msg.dataUrl ||
+        (!wsConnected && !hasCrossTabViewers) ||
+        (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount >= 8 * 1024)
+      ) {
+        sendResponse({ ok: false, skipped: true });
+        return false;
+      }
+      fetch(msg.dataUrl)
+        .then((r) => r.blob())
+        .then((b) => createImageBitmap(b))
+        .then((bmp) => encodeAndDispatchSource(bmp))
+        .catch(() => {});
+      sendResponse({ ok: true });
+      return false;
     }
 
     if (msg.type === "GECKO_OFFSCREEN_STOP") {
