@@ -11,6 +11,57 @@ const parasitePorts = new Set();
 chrome.storage.local.get(["geckoState"], (res) => {
   if (res?.geckoState) cachedGeckoState = res.geckoState;
 });
+if (chrome.storage.session) {
+  chrome.storage.session.get(["streamingTabId", "activePipTabId"], (res) => {
+    if (!streamingTabId && res?.streamingTabId) streamingTabId = res.streamingTabId;
+    if (!activePipTabId && res?.activePipTabId) activePipTabId = res.activePipTabId;
+  });
+}
+
+function setStreamingTabId(tabId) {
+  streamingTabId = tabId || null;
+  try {
+    chrome.storage.session?.set({ streamingTabId: streamingTabId });
+  } catch (_) {}
+}
+
+function setActivePipTabId(tabId) {
+  activePipTabId = tabId || null;
+  try {
+    chrome.storage.session?.set({ activePipTabId: activePipTabId });
+  } catch (_) {}
+}
+
+async function resolveRemoteTargetTabId(msg, sender) {
+  if (msg?.tabId) return msg.tabId;
+  if (sender?.tab?.id) return sender.tab.id;
+  if (streamingTabId) return streamingTabId;
+  if (activePipTabId) return activePipTabId;
+  try {
+    if (chrome.storage.session) {
+      const s = await chrome.storage.session.get(["streamingTabId", "activePipTabId"]);
+      if (s?.streamingTabId) {
+        streamingTabId = s.streamingTabId;
+        return s.streamingTabId;
+      }
+      if (s?.activePipTabId) {
+        activePipTabId = s.activePipTabId;
+        return s.activePipTabId;
+      }
+    }
+  } catch (_) {}
+  try {
+    const audibleTabs = await chrome.tabs.query({ audible: true, url: ["http://*/*", "https://*/*"] });
+    if (audibleTabs?.[0]?.id) return audibleTabs[0].id;
+    const allTabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (const t of allTabs) {
+      if (!t?.id) continue;
+      const info = await chrome.tabs.sendMessage(t.id, { type: "GECKO_GET_PAGE_INFO" }).catch(() => null);
+      if (info?.hasVideo) return t.id;
+    }
+  } catch (_) {}
+  return null;
+}
 
 async function reinjectOpenHttpTabs() {
   try {
@@ -218,7 +269,7 @@ async function startDirectStreamForTab(tabId) {
     .sendMessage(tabId, { type: "GECKO_START_DIRECT_STREAM", directOnly: true })
     .catch(() => null);
   if (res?.ok) {
-    streamingTabId = tabId;
+    setStreamingTabId(tabId);
     return { ok: true, streamingTabId, mode: "direct" };
   }
   setTabStreamKeepAwake(tabId, false);
@@ -262,7 +313,7 @@ async function startTabStream(tabId, preIssuedStreamId) {
   });
 
   if (res?.ok) {
-    streamingTabId = tabId;
+    setStreamingTabId(tabId);
     startCropPolling();
     // Keep Chrome's unthrottled offscreen tabCapture active even if the user switches tabs!
     chrome.tabs.sendMessage(tabId, { type: "GECKO_STOP_DIRECT_STREAM", notifySessionEnd: false }).catch(() => {});
@@ -275,7 +326,7 @@ async function startTabStream(tabId, preIssuedStreamId) {
 async function stopTabStream() {
   stopCropPolling();
   const prevTabId = streamingTabId;
-  streamingTabId = null;
+  setStreamingTabId(null);
   ghostWsConnected = false;
   if (prevTabId) {
     chrome.tabs
@@ -333,9 +384,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "GECKO_PIP_STATUS") {
     if (msg.open && sender.tab?.id) {
-      activePipTabId = sender.tab.id;
+      setActivePipTabId(sender.tab.id);
     } else if (!msg.open && sender.tab?.id === activePipTabId) {
-      activePipTabId = null;
+      setActivePipTabId(null);
     }
     sendResponse({ ok: true, activePipTabId });
     return false;
@@ -343,13 +394,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "GECKO_GHOST_WS_STATUS") {
     ghostWsConnected = Boolean(msg.connected);
+    if (ghostWsConnected && sender?.tab?.id && !streamingTabId) {
+      setStreamingTabId(sender.tab.id);
+    }
     return false;
   }
 
   if (msg.type === "GECKO_STREAM_STOPPED") {
     stopCropPolling();
     const prevTabId = streamingTabId;
-    streamingTabId = null;
+    setStreamingTabId(null);
     ghostWsConnected = false;
     if (prevTabId) {
       chrome.tabs.sendMessage(prevTabId, { type: "GECKO_STOP_DIRECT_STREAM" }).catch(() => {});
@@ -385,8 +439,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "GECKO_REMOTE_VIDEO_CMD") {
-    const targetId = msg.tabId || streamingTabId || activePipTabId;
-    if (targetId) {
+    (async () => {
+      const targetId = await resolveRemoteTargetTabId(msg, sender);
+      if (!targetId) return;
       // Instant OS-level Chrome Tab Mute (<5ms, immune to Bilibili/YouTube/Douyin player overrides!)
       if (msg.action === "setMuted" || msg.action === "toggleMute") {
         chrome.tabs.get(targetId, (tab) => {
@@ -404,9 +459,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           setTimeout(() => pushImmediateMetaForTab(targetId), 25);
         });
-        return false;
+        return;
       }
 
+      await ensureTabContentScripts(targetId);
       chrome.tabs
         .sendMessage(targetId, {
           type: "GECKO_EXEC_VIDEO_CMD",
@@ -418,7 +474,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           setTimeout(() => pushImmediateMetaForTab(targetId), 30);
         })
         .catch(() => {});
-    }
+    })();
     return false;
   }
 
@@ -465,7 +521,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         setTabStreamKeepAwake(streamingTabId, false);
         chrome.runtime.sendMessage({ type: "GECKO_OFFSCREEN_STOP" }).catch(() => {});
       }
-      streamingTabId = tid;
+      setStreamingTabId(tid);
       await chrome.scripting
         .executeScript({ target: { tabId: tid }, world: "MAIN", files: ["page-hooks.js"] })
         .catch(() => {});
@@ -498,7 +554,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === activePipTabId) activePipTabId = null;
+  if (tabId === activePipTabId) setActivePipTabId(null);
   if (tabId === streamingTabId) stopTabStream();
 });
 
@@ -543,7 +599,7 @@ chrome.commands.onCommand.addListener(async (command) => {
       chrome.tabs
         .sendMessage(activePipTabId, { type: "GECKO_CLOSE_PIP" })
         .catch(() => {});
-      activePipTabId = null;
+      setActivePipTabId(null);
     } else {
       chrome.tabs
         .sendMessage(tab.id, { type: "GECKO_REQUEST_OPEN_OR_PROMPT" })

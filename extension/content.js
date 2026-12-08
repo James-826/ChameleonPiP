@@ -1355,39 +1355,64 @@
     }
   }
 
+  function resolveControllableVideo() {
+    if (directStreamActive && directVideoEl && directVideoEl.isConnected) return directVideoEl;
+    if (activeVideo && activeVideo.isConnected) return activeVideo;
+    return findBestVideo();
+  }
+
   function execCmdOnVideo(v, msg) {
     if (!v) return;
+    const syncDirectMeta = () => {
+      if (directStreamActive) pushDirectMetaNow();
+    };
+    const triggerPlay = () => {
+      v.play()
+        .then(syncDirectMeta)
+        .catch(() => {
+          const btn = document.querySelector(".bpx-player-ctrl-play, .ytp-play-button, .xgplayer-play");
+          if (btn && v.paused) btn.click();
+          setTimeout(syncDirectMeta, 40);
+        });
+    };
     if (msg.action === "togglePlay") {
-      if (v.paused) v.play().catch(() => {});
-      else v.pause();
+      if (v.paused) triggerPlay();
+      else { v.pause(); syncDirectMeta(); }
     } else if (msg.action === "setPaused") {
-      if (msg.value) v.pause();
-      else v.play().catch(() => {});
+      if (msg.value) { v.pause(); syncDirectMeta(); }
+      else triggerPlay();
     } else if (msg.action === "pause") {
       v.pause();
+      syncDirectMeta();
     } else if (msg.action === "play") {
-      v.play().catch(() => {});
+      triggerPlay();
     } else if (msg.action === "seek") {
       v.currentTime = Core.clamp(v.currentTime + Number(msg.delta || 0), 0, v.duration || Infinity);
+      syncDirectMeta();
     } else if (msg.action === "seekTo" && Number.isFinite(msg.value)) {
       v.currentTime = Core.clamp(msg.value, 0, v.duration || Infinity);
+      syncDirectMeta();
     } else if (msg.action === "setMuted") {
       const targetMuted = Boolean(msg.value);
       v.muted = targetMuted;
       if (!targetMuted && v.volume < 0.05) {
         v.volume = 0.85;
       }
+      syncDirectMeta();
     } else if (msg.action === "toggleMute") {
       const currentlyMuted = v.muted || v.volume === 0;
       v.muted = !currentlyMuted;
       if (currentlyMuted && v.volume < 0.05) {
         v.volume = 0.85;
       }
+      syncDirectMeta();
     } else if (msg.action === "setVolume" && Number.isFinite(msg.value)) {
       v.volume = Core.clamp(msg.value, 0, 1);
       if (v.volume > 0) v.muted = false;
+      syncDirectMeta();
     } else if (msg.action === "setRate" && Number.isFinite(msg.value)) {
       v.playbackRate = msg.value;
+      syncDirectMeta();
     }
   }
 
@@ -1531,7 +1556,7 @@
   }
 
   function pushDirectMetaNow() {
-    if (!directOnlyMode || !directStreamActive || !directBridgeReady || !directBridgeFrame?.contentWindow) return;
+    if (!directStreamActive || !directBridgeReady || !directBridgeFrame?.contentWindow) return;
     const crop = getNormalizedVideoCrop();
     if (!crop) return;
     try {
@@ -1567,6 +1592,19 @@
     if (msg && msg.type === "GECKO_BRIDGE_LOADED") {
       directBridgeLoaded = true;
       flushPendingBridgePort();
+      return;
+    }
+    if (msg && msg.type === "GECKO_BRIDGE_REMOTE_CMD" && msg.cmd) {
+      execCmdOnVideo(resolveControllableVideo(), msg.cmd);
+      pushDirectMetaNow();
+      setTimeout(pushDirectMetaNow, 55);
+      return;
+    }
+    if (msg && msg.type === "GECKO_BRIDGE_REMOTE_PATCH" && msg.patch) {
+      state = Core.normalizeState({ ...state, ...msg.patch });
+      if (chrome?.storage?.local) {
+        chrome.storage.local.set({ geckoState: state });
+      }
       return;
     }
     if (msg && msg.type === "GECKO_BRIDGE_WS_STATE") {
@@ -2093,7 +2131,11 @@
         return false;
       }
       if (msg.type === "GECKO_EXEC_VIDEO_CMD") {
-        execCmdOnVideo(activeVideo || findBestVideo(), msg);
+        execCmdOnVideo(resolveControllableVideo(), msg);
+        if (directStreamActive) {
+          pushDirectMetaNow();
+          setTimeout(pushDirectMetaNow, 55);
+        }
         sendResponse({ ok: true });
         return false;
       }

@@ -67,13 +67,27 @@
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "cmd") {
+            const isTabMute = msg.action === "setMuted" || msg.action === "toggleMute";
+            if (!isTabMute && window.parent && window.parent !== window) {
+              try {
+                window.parent.postMessage({ type: "GECKO_BRIDGE_REMOTE_CMD", cmd: msg }, "*");
+                return;
+              } catch (_) {}
+            }
             chrome.runtime.sendMessage({
               type: "GECKO_REMOTE_VIDEO_CMD",
               action: msg.action,
               delta: msg.delta,
               value: msg.value,
-            }).catch(() => {});
+            }).catch(() => {
+              try {
+                window.parent?.postMessage({ type: "GECKO_BRIDGE_REMOTE_CMD", cmd: msg }, "*");
+              } catch (_2) {}
+            });
           } else if (msg.type === "statePatch" && msg.patch) {
+            try {
+              window.parent?.postMessage({ type: "GECKO_BRIDGE_REMOTE_PATCH", patch: msg.patch }, "*");
+            } catch (_) {}
             chrome.runtime.sendMessage({
               type: "GECKO_REMOTE_STATE_PATCH",
               patch: msg.patch,

@@ -847,15 +847,20 @@
               renderPlayerControls(true);
               return;
             }
-            if (action === "togglePlay" || action === "setPaused" || action === "play" || action === "pause") {
+            if (action === "togglePlay") {
+              player.paused = !player.paused;
+              pausedLockUntil = now + 700;
+              ws.send(JSON.stringify({ type: "cmd", action: "togglePlay" }));
+              renderPlayerControls(true);
+              return;
+            }
+            if (action === "setPaused" || action === "play" || action === "pause") {
               const targetPaused =
                 action === "setPaused"
                   ? Boolean(extra.value)
                   : action === "play"
                   ? false
-                  : action === "pause"
-                  ? true
-                  : !player.paused;
+                  : true;
               player.paused = targetPaused;
               pausedLockUntil = now + 700;
               ws.send(JSON.stringify({ type: "cmd", action: "setPaused", value: targetPaused }));
@@ -1178,6 +1183,7 @@
                 if (!hasLiveChromeStream) {
                   hasLiveChromeStream = true;
                   demoRunning = false;
+                  player.paused = false;
                   postNative({ action: "chromeStreamStarted" });
                   localVideo.pause();
                   localVideo.srcObject = null;
@@ -1187,6 +1193,7 @@
                   hudBottom.style.display = "flex";
                   idleCard.style.display = "none";
                   render();
+                  notifyHostPlayer(true);
                 }
                 if (pendingFrameData) {
                   // Return credit for overwritten intermediate frame so hub stays in lockstep
@@ -1213,6 +1220,9 @@
                       state.stealthSubtitle = msg.state.stealthSubtitle;
                     }
                     if (msg.player) {
+                      if (!hasLiveChromeStream && !demoRunning && !localVideo.src) {
+                        hasLiveChromeStream = true;
+                      }
                       const nowTs = performance.now();
                       const incoming = { ...msg.player };
                       if (nowTs < mutedLockUntil) delete incoming.muted;

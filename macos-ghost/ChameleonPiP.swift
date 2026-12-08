@@ -42,6 +42,7 @@ final class FirstMouseWebView: WKWebView {
 
 final class FlippedControlsView: NSView {
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Custom sleek pill button for the pure-AppKit Dynamic Island (100% crisp, never blank!)
@@ -53,6 +54,8 @@ final class IslandPillButton: NSControl {
     var onClick: (() -> Void)?
     private var isHovered = false
     private var isPressed = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(frame: NSRect, title: String, primary: Bool = false) {
         self.title = title
@@ -130,6 +133,8 @@ final class DynamicIslandShellView: NSView {
     var onToggleExpand: (() -> Void)?
 
     private var hoveredSide: Int = 0 // 0=none, 1=left ear, 2=right ear
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -507,6 +512,7 @@ final class LocalWebSocketHub {
     private var arenaViewIds: Set<ObjectIdentifier> = []
     private var producerIds: Set<ObjectIdentifier> = []
     private var offscreenIds: Set<ObjectIdentifier> = []
+    private var activeSourceId: ObjectIdentifier? = nil
     // Credit-gated 1-frame mailbox: prevents TCP/WebKit IPC queue buildup across hours of streaming
     private var sendingBinary: Set<ObjectIdentifier> = []
     private var pendingBinary: [ObjectIdentifier: Data] = [:]
@@ -571,6 +577,7 @@ final class LocalWebSocketHub {
         arenaViewIds.remove(id)
         producerIds.remove(id)
         offscreenIds.remove(id)
+        if activeSourceId == id { activeSourceId = nil }
         sendingBinary.remove(id)
         pendingBinary.removeValue(forKey: id)
         ghostCredits.removeValue(forKey: id)
@@ -653,8 +660,10 @@ final class LocalWebSocketHub {
                         self.onArenaConnected?()
                     } else if text.contains("\"role\":\"offscreenController\"") {
                         self.offscreenIds.insert(id)
+                        if self.activeSourceId == nil { self.activeSourceId = id }
                     } else if text.contains("\"role\":\"streamProducer\"") {
                         self.producerIds.insert(id)
+                        self.activeSourceId = id
                     } else if self.arenaViewIds.contains(id) {
                         if text.contains("\"type\":\"membershipUpdated\"") {
                             self.broadcast(data: data, opcode: .text, toGhostViews: true, sender: id)
@@ -673,6 +682,13 @@ final class LocalWebSocketHub {
                             self.broadcast(data: data, opcode: .text, toGhostViews: false, sender: id)
                         }
                     } else {
+                        if self.producerIds.contains(id) || self.offscreenIds.contains(id) {
+                            if text.contains("\"type\":\"streamStopped\"") {
+                                if self.activeSourceId == id { self.activeSourceId = nil }
+                            } else if text.contains("\"type\":\"meta\"") {
+                                self.activeSourceId = id
+                            }
+                        }
                         self.broadcast(data: data, opcode: .text, toGhostViews: true, sender: id)
                         // Also mirror meta telemetry to any open Arena Leaderboard / PK window!
                         let meta = NWProtocolWebSocket.Metadata(opcode: .text)
@@ -683,6 +699,7 @@ final class LocalWebSocketHub {
                     }
                 } else if opcode == .binary {
                     if self.producerIds.contains(id) || self.offscreenIds.contains(id) {
+                        self.activeSourceId = id
                         let now = CFAbsoluteTimeGetCurrent()
                         if now - self.lastExternalProducerNotifyAt > 0.8 {
                             self.lastExternalProducerNotifyAt = now
@@ -754,13 +771,15 @@ final class LocalWebSocketHub {
             return
         }
 
-        // Control cmds & statePatch from ghostView: strictly route to offscreenController OR direct streamProducer
-        if !offscreenIds.isEmpty {
-            for cid in offscreenIds where cid != sender {
-                connections[cid]?.send(content: data, contentContext: ctx, isComplete: true, completion: .idempotent)
-            }
+        // Control cmds & statePatch from ghostView: route directly to the active streaming source first!
+        if let sid = activeSourceId, sid != sender, let activeConn = connections[sid] {
+            activeConn.send(content: data, contentContext: ctx, isComplete: true, completion: .idempotent)
         } else if !producerIds.isEmpty {
             for cid in producerIds where cid != sender {
+                connections[cid]?.send(content: data, contentContext: ctx, isComplete: true, completion: .idempotent)
+            }
+        } else if !offscreenIds.isEmpty {
+            for cid in offscreenIds where cid != sender {
                 connections[cid]?.send(content: data, contentContext: ctx, isComplete: true, completion: .idempotent)
             }
         } else {
@@ -1573,6 +1592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             defer: false
         )
         islandPanel.allowKeyWindow = true
+        islandPanel.becomesKeyOnlyIfNeeded = true
         islandPanel.isOpaque = false
         islandPanel.backgroundColor = .clear
         islandPanel.hasShadow = true
@@ -1772,7 +1792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         isPlayerPaused.toggle()
         islandShell.isPlayerPaused = isPlayerPaused
         syncNativeIslandControls()
-        sendPlayerCmdToWebView("{\"action\":\"setPaused\",\"value\":\(isPlayerPaused ? "true" : "false")}")
+        sendPlayerCmdToWebView("{\"action\":\"togglePlay\"}")
     }
 
     private func setHoverReveal(_ enabled: Bool) {
@@ -3425,15 +3445,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             execPlayerCmd(cmd) {
               const v = targetVideo || findBestVideo();
               if (!v || !cmd) return;
-              if (cmd.action === 'setPaused') { cmd.value ? v.pause() : v.play().catch(() => {}); }
-              else if (cmd.action === 'togglePlay') { v.paused ? v.play().catch(() => {}) : v.pause(); }
+              const tryPlay = () => v.play().catch(() => {
+                const btn = document.querySelector('.bpx-player-ctrl-play, .ytp-play-button, .xgplayer-play');
+                if (btn && v.paused) btn.click();
+              });
+              if (cmd.action === 'setPaused') { cmd.value ? v.pause() : tryPlay(); }
+              else if (cmd.action === 'togglePlay') { v.paused ? tryPlay() : v.pause(); }
               else if (cmd.action === 'seek') { v.currentTime = Math.max(0, (v.currentTime || 0) + Number(cmd.delta || 0)); }
               else if (cmd.action === 'seekTo' && Number.isFinite(cmd.value)) { v.currentTime = Math.max(0, cmd.value); }
               else if (cmd.action === 'setMuted') { v.muted = Boolean(cmd.value); if (!v.muted && v.volume < 0.05) v.volume = 0.85; }
               else if (cmd.action === 'toggleMute') { v.muted = !(v.muted || v.volume === 0); if (!v.muted && v.volume < 0.05) v.volume = 0.85; }
               else if (cmd.action === 'setVolume' && Number.isFinite(cmd.value)) { v.volume = Math.max(0, Math.min(1, Number(cmd.value))); v.muted = v.volume === 0; }
               else if (cmd.action === 'setRate' && Number.isFinite(cmd.value)) { v.playbackRate = Number(cmd.value); }
-              setTimeout(pushMetaNow, 30);
+              setTimeout(pushMetaNow, 10);
+              setTimeout(pushMetaNow, 60);
             }
           };
         })();
@@ -3901,6 +3926,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             if bossMode {
                 setBoss(false)
             }
+            hasActiveVideoPlaying = true
+            isPlayerPaused = false
+            islandShell?.isPlayerPaused = false
             panel?.orderFrontRegardless()
             syncNativeIslandControls()
         case "stateChanged":
